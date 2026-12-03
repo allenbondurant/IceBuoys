@@ -514,7 +514,7 @@ server <- function(input, output, session) {
 
   output$latest_camera_image <- renderUI({
     snapshot <- camera_snapshot()
-    if (nrow(snapshot) == 0) return(p("No camera image is available yet."))
+    if (nrow(snapshot) == 0) return(p("No camera image received yet."))
     tags$a(
       href = snapshot$original_url[[1]],
       target = "_blank",

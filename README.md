@@ -72,4 +72,6 @@ No app code needs to be duplicated for another site.
 
 The Shiny app reads each site's `featured` image directly from its public FieldCam Cloud R2 manifest. The default base URL is the pilot's `r2.dev` address and can be overridden with `FIELD_CAM_BASE_URL` when a custom domain is introduced.
 
+The Smith Lake and Alexander Lake pages already look for `smith-lake` and `alexander-lake`. Add the camera IDs under the `icebuoys` project in FieldCam Cloud with those exact slugs (the camera names `Smith Lake` and `Alexander Lake` generate them by default). Once ingestion publishes a usable daylight image, the photo appears automatically; the app checks its manifest every five minutes while the site is open. No Shiny redeploy is needed to add either camera.
+
 The legacy Windows downloader, GitHub camera manifest, and repository image copies are no longer inputs to the Shiny display. They are intentionally left intact during the cutover and can be retired separately after the R2-backed app has been verified.

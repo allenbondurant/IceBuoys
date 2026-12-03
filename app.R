@@ -36,6 +36,12 @@ sensor_config <- suppressMessages(
     model_candidate = tolower(as.character(model_candidate)) %in% c("true", "1", "yes")
   )
 
+ice_measurements <- readr::read_csv(
+  "data/ice_measurements.csv",
+  col_types = cols(site_id = col_character(), date = col_date(), thickness_cm = col_double(),
+                   team = col_character(), note = col_character())
+)
+
 read_csv_source <- function(remote_url, local_path, cache_bust = TRUE) {
   source <- local_path
   if (nzchar(remote_url)) {
@@ -223,7 +229,7 @@ ui <- fluidPage(
   div(
     class = "dashboard-card chart-card",
     h2("Temperature and calculated ice thickness"),
-    p(class = "chart-subtitle", "Temperature observations since September 1, with daily ice thickness where configured."),
+    p(class = "chart-subtitle", "Temperature since September 1; calculated ice thickness is dashed and field measurements are diamonds."),
     plotOutput("combined_plot", height = "560px")
   )
 )
@@ -374,12 +380,17 @@ server <- function(input, output, session) {
   output$combined_plot <- renderPlot({
     temperatures <- temperature_data()
     ice <- model_data()
+    measurements <- ice_measurements %>%
+      filter(site_id == active_site()$site_id[[1]], !is.na(date),
+             is.finite(thickness_cm), date >= season_start()) %>%
+      mutate(plot_time = as.POSIXct(paste(date, "12:00:00"), tz = site_timezone()))
     validate(need(nrow(temperatures) > 0, "No temperature data are available after September 1."))
 
     temperature_upper <- max(temperatures$temp_c, na.rm = TRUE)
     temperature_upper <- max(5, temperature_upper)
     has_ice <- nrow(ice) > 0
-    ice_upper <- if (has_ice) max(ice$calculated_thickness_cm, na.rm = TRUE) else 0
+    has_measurements <- nrow(measurements) > 0
+    ice_upper <- max(c(0, ice$calculated_thickness_cm, measurements$thickness_cm), na.rm = TRUE)
     ice_scale <- if (is.finite(ice_upper) && ice_upper > 0) {
       ice_upper / temperature_upper
     } else {
@@ -391,7 +402,7 @@ server <- function(input, output, session) {
       0
     }
     ice_breaks <- ice_breaks[ice_breaks >= 0]
-    plot_end <- max(c(temperatures$local_time, ice$plot_time), na.rm = TRUE)
+    plot_end <- max(c(temperatures$local_time, ice$plot_time, measurements$plot_time), na.rm = TRUE)
     sensor_channels <- levels(droplevels(temperatures$channel))
     sensor_palette <- c("#334e68", "#168aad", "#db7c26", "#2a9d8f", "#d1495b", "#5c4d7d")
     sensor_colors <- stats::setNames(
@@ -399,6 +410,7 @@ server <- function(input, output, session) {
       sensor_channels
     )
     series_colors <- if (has_ice) c(sensor_colors, "Calculated ice thickness" = "#7b2cbf") else sensor_colors
+    if (has_measurements) series_colors <- c(series_colors, "Measured ice thickness" = "#912b65")
 
     ggplot(temperatures, aes(local_time, temp_c, color = channel)) +
       geom_hline(yintercept = 0, color = "#9aabb5", linetype = "dotted", linewidth = .6) +
@@ -414,6 +426,13 @@ server <- function(input, output, session) {
         linewidth = 1.35,
         linetype = "longdash",
         na.rm = TRUE
+      )) +
+      (if (has_measurements) geom_point(
+        data = measurements,
+        aes(x = plot_time, y = thickness_cm / ice_scale, color = "Measured ice thickness"),
+        inherit.aes = FALSE,
+        shape = 18,
+        size = 4
       )) +
       scale_color_manual(
         values = series_colors,
@@ -431,9 +450,9 @@ server <- function(input, output, session) {
       ) +
       scale_y_continuous(
         name = "Temperature (°C)",
-        sec.axis = if (has_ice) sec_axis(
+        sec.axis = if (has_ice || has_measurements) sec_axis(
           ~ . * ice_scale,
-          name = "Calculated ice thickness (cm)",
+          name = "Ice thickness (cm)",
           breaks = ice_breaks
         ) else waiver()
       ) +

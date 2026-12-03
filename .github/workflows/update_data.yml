@@ -31,7 +31,7 @@ jobs:
       - name: Fetch observations
         env:
           LICOR_API_TOKEN: ${{ secrets.LICOR_API_TOKEN }}
-          LICOR_LOGGER_SN: "22188604"
+          LICOR_LOGGER_SN: "22188604,22670108,22670109"
         run: python scripts/fetch_licor.py
 
       - name: Commit updated data

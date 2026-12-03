@@ -383,7 +383,10 @@ server <- function(input, output, session) {
     measurements <- ice_measurements %>%
       filter(site_id == active_site()$site_id[[1]], !is.na(date),
              is.finite(thickness_cm), date >= season_start()) %>%
-      mutate(plot_time = as.POSIXct(paste(date, "12:00:00"), tz = site_timezone()))
+      mutate(plot_time = as.POSIXct(
+        format(date, "%Y-%m-%d 12:00:00"),
+        format = "%Y-%m-%d %H:%M:%S", tz = site_timezone()
+      ))
     validate(need(nrow(temperatures) > 0, "No temperature data are available after September 1."))
 
     temperature_upper <- max(temperatures$temp_c, na.rm = TRUE)

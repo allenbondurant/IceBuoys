@@ -334,14 +334,43 @@ server <- function(input, output, session) {
       arrange(date)
   })
 
+  model_anchor <- reactive({
+    anchor_date <- as.Date(active_site()$model_anchor_date[[1]], format = "%Y-%m-%d")
+    if (is.na(anchor_date)) return(NULL)
+    anchor <- ice_measurements %>%
+      filter(site_id == active_site()$site_id[[1]], date == anchor_date,
+             is.finite(thickness_cm), thickness_cm > 0)
+    validate(need(nrow(anchor) == 1, "The model needs one valid measurement on its start date."))
+    anchor
+  })
+
+  local_noon <- function(date) {
+    as.POSIXct(format(date, "%Y-%m-%d 12:00:00"),
+               format = "%Y-%m-%d %H:%M:%S", tz = site_timezone())
+  }
+
   model_data <- reactive({
-    daily_surface_temperature() %>%
+    anchor <- model_anchor()
+    daily <- daily_surface_temperature()
+    initial_cm <- 0
+    if (!is.null(anchor)) {
+      initial_cm <- anchor$thickness_cm[[1]]
+      daily <- daily %>% filter(date > anchor$date[[1]])
+    }
+
+    result <- daily %>%
       mutate(
         daily_fdd = pmax(0, -surface_daily_mean_c),
         cumulative_fdd = cumsum(daily_fdd),
-        calculated_thickness_cm = MODEL_ALPHA * sqrt(cumulative_fdd),
-        plot_time = as.POSIXct(date, tz = site_timezone()) + hours(12)
+        calculated_thickness_cm = sqrt(initial_cm^2 + MODEL_ALPHA^2 * cumulative_fdd),
+        plot_time = if (is.null(anchor)) as.POSIXct(date, tz = site_timezone()) + hours(12) else local_noon(date)
       )
+    if (is.null(anchor) || nrow(result) == 0) return(result)
+    bind_rows(
+      tibble(date = anchor$date, daily_fdd = 0, cumulative_fdd = 0,
+             calculated_thickness_cm = initial_cm, plot_time = local_noon(anchor$date)),
+      result
+    )
   })
 
   output$ice_summary <- renderUI({
@@ -350,6 +379,7 @@ server <- function(input, output, session) {
     validate(need(nrow(model) > 0, "Surface temperature data are unavailable."))
     current <- tail(model, 1)
     model_start <- active_site()$default_model_start[[1]]
+    anchor <- model_anchor()
     surface_count <- site_sensor_config() %>%
       filter(model_candidate) %>%
       summarise(count = n_distinct(sensor_sn)) %>%
@@ -366,11 +396,16 @@ server <- function(input, output, session) {
           if (surface_count == 1) "" else "s"
         ))
       ),
+      if (!is.null(anchor)) div(
+        class = "ice-detail",
+        "Initialized from ", number(anchor$thickness_cm[[1]], accuracy = 0.1),
+        " cm measured on ", format(anchor$date[[1]], "%B %d, %Y"), "."
+      ),
       div(
         class = "ice-detail",
         number(current$cumulative_fdd, accuracy = 0.1),
         " accumulated freezing degree days",
-        if (!is.na(model_start)) paste(" from", format(model$date[[1]], "%B %d, %Y")),
+        if (!is.na(model_start)) paste(" from", format(as.Date(model_start), "%B %d, %Y")),
         " through ",
         format(current$date, "%B %d, %Y")
       )

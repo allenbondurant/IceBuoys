@@ -223,7 +223,7 @@ ui <- fluidPage(
   div(
     class = "dashboard-card chart-card",
     h2("Temperature and calculated ice thickness"),
-    p(class = "chart-subtitle", "Hourly temperature observations and calculated daily ice thickness since September 1."),
+    p(class = "chart-subtitle", "Temperature observations since September 1, with daily ice thickness where configured."),
     plotOutput("combined_plot", height = "560px")
   )
 )
@@ -325,8 +325,6 @@ server <- function(input, output, session) {
   })
 
   model_data <- reactive({
-    validate(need(nrow(daily_surface_temperature()) > 0, "Surface temperature data are unavailable."))
-
     daily_surface_temperature() %>%
       mutate(
         daily_fdd = pmax(0, -surface_daily_mean_c),
@@ -337,7 +335,9 @@ server <- function(input, output, session) {
   })
 
   output$ice_summary <- renderUI({
+    validate(need(any(site_sensor_config()$model_candidate), "Ice thickness is not configured for this site yet."))
     current <- tail(model_data(), 1)
+    validate(need(nrow(current) > 0, "Surface temperature data are unavailable."))
     surface_count <- site_sensor_config() %>%
       filter(model_candidate) %>%
       summarise(count = n_distinct(sensor_sn)) %>%
@@ -370,7 +370,8 @@ server <- function(input, output, session) {
 
     temperature_upper <- max(temperatures$temp_c, na.rm = TRUE)
     temperature_upper <- max(5, temperature_upper)
-    ice_upper <- max(ice$calculated_thickness_cm, na.rm = TRUE)
+    has_ice <- nrow(ice) > 0
+    ice_upper <- if (has_ice) max(ice$calculated_thickness_cm, na.rm = TRUE) else 0
     ice_scale <- if (is.finite(ice_upper) && ice_upper > 0) {
       ice_upper / temperature_upper
     } else {
@@ -389,12 +390,12 @@ server <- function(input, output, session) {
       rep(sensor_palette, length.out = length(sensor_channels)),
       sensor_channels
     )
-    series_colors <- c(sensor_colors, "Calculated ice thickness" = "#7b2cbf")
+    series_colors <- if (has_ice) c(sensor_colors, "Calculated ice thickness" = "#7b2cbf") else sensor_colors
 
     ggplot(temperatures, aes(local_time, temp_c, color = channel)) +
       geom_hline(yintercept = 0, color = "#9aabb5", linetype = "dotted", linewidth = .6) +
       geom_line(linewidth = .72, alpha = .9, na.rm = TRUE) +
-      geom_line(
+      (if (has_ice) geom_line(
         data = ice,
         aes(
           x = plot_time,
@@ -405,10 +406,10 @@ server <- function(input, output, session) {
         linewidth = 1.35,
         linetype = "longdash",
         na.rm = TRUE
-      ) +
+      )) +
       scale_color_manual(
         values = series_colors,
-        breaks = c(sensor_channels, "Calculated ice thickness"),
+        breaks = names(series_colors),
         drop = FALSE
       ) +
       scale_x_datetime(
@@ -422,11 +423,11 @@ server <- function(input, output, session) {
       ) +
       scale_y_continuous(
         name = "Temperature (°C)",
-        sec.axis = sec_axis(
+        sec.axis = if (has_ice) sec_axis(
           ~ . * ice_scale,
           name = "Calculated ice thickness (cm)",
           breaks = ice_breaks
-        )
+        ) else waiver()
       ) +
       labs(x = NULL, color = NULL) +
       theme_minimal(base_size = 12) +

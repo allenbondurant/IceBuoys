@@ -9,16 +9,14 @@ library(scales)
 # Backend configuration
 DEFAULT_SITE_ID <- Sys.getenv("DEFAULT_SITE_ID", "dot-lake")
 MODEL_ALPHA <- 3.5
-SURFACE_SENSOR_SNS <- c("22585844-1", "22585845-1")
-TEMPERATURE_SENSOR_SNS <- c("22578302-3", SURFACE_SENSOR_SNS)
 
 OBSERVATIONS_URL <- Sys.getenv(
   "OBSERVATIONS_CSV_URL",
   "https://raw.githubusercontent.com/allenbondurant/IceBuoys/main/data/licor_observations.csv"
 )
-CAMERA_MANIFEST_URL <- Sys.getenv(
-  "CAMERA_MANIFEST_URL",
-  "https://raw.githubusercontent.com/allenbondurant/IceBuoys/main/data/camera_manifest.csv"
+FIELD_CAM_BASE_URL <- Sys.getenv(
+  "FIELD_CAM_BASE_URL",
+  "https://pub-6bd68a1316f24c5c88de17eef39f5a30.r2.dev"
 )
 
 site_config <- suppressMessages(
@@ -31,6 +29,17 @@ site_config <- suppressMessages(
 
 sensor_config <- suppressMessages(
   readr::read_csv("data/sensor_config.csv", show_col_types = FALSE)
+) %>%
+  mutate(
+    site_id = as.character(site_id),
+    sensor_sn = as.character(sensor_sn),
+    model_candidate = tolower(as.character(model_candidate)) %in% c("true", "1", "yes")
+  )
+
+ice_measurements <- readr::read_csv(
+  "data/ice_measurements.csv",
+  col_types = cols(site_id = col_character(), date = col_date(), thickness_cm = col_double(),
+                   team = col_character(), note = col_character())
 )
 
 read_csv_source <- function(remote_url, local_path, cache_bust = TRUE) {
@@ -46,6 +55,28 @@ read_csv_source <- function(remote_url, local_path, cache_bust = TRUE) {
 
   suppressMessages(
     readr::read_csv(source, show_col_types = FALSE, na = c("", "NA", "null"))
+  )
+}
+
+read_camera_snapshot <- function(camera_slug) {
+  if (is.na(camera_slug) || !nzchar(camera_slug)) return(tibble())
+
+  manifest_url <- paste0(
+    sub("/$", "", FIELD_CAM_BASE_URL),
+    "/manifests/cameras/", camera_slug,
+    "/latest.json?refresh=", floor(as.numeric(Sys.time()) / 300)
+  )
+  manifest <- jsonlite::fromJSON(manifest_url, simplifyVector = FALSE)
+  item <- manifest$featured
+  if (is.null(item) || is.null(item$objects$web$url)) return(tibble())
+
+  tibble(
+    image_id = as.character(item$id),
+    timestamp_utc = lubridate::ymd_hms(item$captured_at_utc, tz = "UTC", quiet = TRUE),
+    image_url = as.character(item$objects$web$url),
+    original_url = as.character(item$objects$original$url),
+    brightness = as.numeric(item$brightness),
+    usable_daylight = isTRUE(item$usable_daylight)
   )
 }
 
@@ -110,7 +141,7 @@ theme_ice <- bslib::bs_theme(
 ui <- fluidPage(
   theme = theme_ice,
   tags$head(
-    tags$title("IceBuoys — Dot Lake"),
+    tags$title("IceBuoys"),
     tags$style(HTML("
       body { background: #eef4f6; }
       .container-fluid { max-width: 1380px; padding: 0 24px 32px 24px; }
@@ -119,6 +150,11 @@ ui <- fluidPage(
       .hero-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; }
       .hero h1 { margin: 0; font-size: 2rem; font-weight: 750; }
       .hero p { margin: 4px 0 0 0; opacity: .9; }
+      .hero-controls { display: flex; align-items: flex-end; justify-content: flex-end; gap: 18px; }
+      .site-picker .form-group { margin-bottom: 0; }
+      .site-picker label { display: block; color: white; font-size: .8rem; opacity: .88; margin-bottom: 3px; }
+      .site-picker .selectize-control { margin-bottom: 0; }
+      .site-picker .selectize-input { min-height: 36px; border: 0; box-shadow: none; }
       .updated { text-align: right; font-size: .88rem; opacity: .88; }
       .top-grid { display: grid; grid-template-columns: minmax(320px, .8fr) minmax(440px, 1.2fr);
                   gap: 18px; align-items: stretch; margin-bottom: 18px; }
@@ -144,6 +180,7 @@ ui <- fluidPage(
         .top-grid { grid-template-columns: 1fr; }
         .thickness-card { min-height: 310px; }
         .hero-row { align-items: flex-start; flex-direction: column; }
+        .hero-controls { width: 100%; justify-content: space-between; }
         .updated { text-align: left; }
       }
       @media (max-width: 560px) {
@@ -158,7 +195,20 @@ ui <- fluidPage(
     div(
       class = "hero-row",
       div(h1("IceBuoys"), p(textOutput("site_name", inline = TRUE))),
-      div(class = "updated", uiOutput("last_updated"))
+      div(
+        class = "hero-controls",
+        div(
+          class = "site-picker",
+          selectInput(
+            "site_id",
+            "Monitoring site",
+            choices = stats::setNames(site_config$site_id, site_config$site_name),
+            selected = DEFAULT_SITE_ID,
+            width = "220px"
+          )
+        ),
+        div(class = "updated", uiOutput("last_updated"))
+      )
     )
   ),
   uiOutput("data_mode_banner"),
@@ -179,7 +229,7 @@ ui <- fluidPage(
   div(
     class = "dashboard-card chart-card",
     h2("Temperature and calculated ice thickness"),
-    p(class = "chart-subtitle", "Hourly temperature observations and calculated daily ice thickness since September 1."),
+    p(class = "chart-subtitle", "Temperature since September 1; calculated ice thickness is dashed and field measurements are diamonds."),
     plotOutput("combined_plot", height = "560px")
   )
 )
@@ -193,9 +243,17 @@ server <- function(input, output, session) {
   )
 
   active_site <- reactive({
-    selected <- site_config %>% filter(site_id == DEFAULT_SITE_ID)
-    validate(need(nrow(selected) == 1, "The default site is not configured."))
+    selected_id <- input$site_id
+    if (is.null(selected_id) || !nzchar(selected_id)) selected_id <- DEFAULT_SITE_ID
+    selected <- site_config %>% filter(site_id == selected_id)
+    validate(need(nrow(selected) == 1, "The selected site is not configured."))
     selected
+  })
+
+  site_sensor_config <- reactive({
+    sensor_config %>%
+      filter(site_id == active_site()$site_id[[1]]) %>%
+      arrange(display_order)
   })
 
   site_timezone <- reactive({
@@ -243,34 +301,32 @@ server <- function(input, output, session) {
 
   temperature_data <- reactive({
     start_time <- as.POSIXct(season_start(), tz = site_timezone())
+    configured <- site_sensor_config() %>%
+      filter(grepl("temperature", sensor_measurement_type, ignore.case = TRUE))
+    channel_levels <- configured$display_name
 
     observations() %>%
-      filter(sensor_sn %in% TEMPERATURE_SENSOR_SNS) %>%
+      filter(sensor_sn %in% configured$sensor_sn) %>%
       mutate(
         local_time = with_tz(timestamp_utc, site_timezone()),
         temp_c = to_celsius(value, unit),
-        channel = case_when(
-          sensor_sn == "22578302-3" ~ "Bed water temperature",
-          sensor_sn == "22585844-1" ~ "Ice surface temperature A",
-          sensor_sn == "22585845-1" ~ "Ice surface temperature B",
-          TRUE ~ display_name
-        ),
-        channel = factor(
-          channel,
-          levels = c(
-            "Bed water temperature",
-            "Ice surface temperature A",
-            "Ice surface temperature B"
-          )
-        )
+        channel = factor(display_name, levels = channel_levels)
       ) %>%
       filter(local_time >= start_time, !is.na(channel))
   })
 
   daily_surface_temperature <- reactive({
+    surface_sensor_sns <- site_sensor_config() %>%
+      filter(model_candidate) %>%
+      pull(sensor_sn)
+
+    model_start <- as.Date(active_site()$default_model_start[[1]], format = "%Y-%m-%d")
+    model_timezone <- if (is.na(model_start)) "UTC" else site_timezone()
+
     temperature_data() %>%
-      filter(sensor_sn %in% SURFACE_SENSOR_SNS) %>%
-      mutate(date = as.Date(local_time)) %>%
+      filter(sensor_sn %in% surface_sensor_sns) %>%
+      mutate(date = as.Date(local_time, tz = model_timezone)) %>%
+      filter(is.na(model_start) | date >= model_start) %>%
       group_by(date, sensor_sn) %>%
       summarise(sensor_daily_mean_c = mean(temp_c, na.rm = TRUE), .groups = "drop") %>%
       group_by(date) %>%
@@ -278,32 +334,79 @@ server <- function(input, output, session) {
       arrange(date)
   })
 
-  model_data <- reactive({
-    validate(need(nrow(daily_surface_temperature()) > 0, "Surface temperature data are unavailable."))
+  model_anchor <- reactive({
+    anchor_date <- as.Date(active_site()$model_anchor_date[[1]], format = "%Y-%m-%d")
+    if (is.na(anchor_date)) return(NULL)
+    anchor <- ice_measurements %>%
+      filter(site_id == active_site()$site_id[[1]], date == anchor_date,
+             is.finite(thickness_cm), thickness_cm > 0)
+    validate(need(nrow(anchor) == 1, "The model needs one valid measurement on its start date."))
+    anchor
+  })
 
-    daily_surface_temperature() %>%
+  local_noon <- function(date) {
+    as.POSIXct(format(date, "%Y-%m-%d 12:00:00"),
+               format = "%Y-%m-%d %H:%M:%S", tz = site_timezone())
+  }
+
+  model_data <- reactive({
+    anchor <- model_anchor()
+    daily <- daily_surface_temperature()
+    initial_cm <- 0
+    if (!is.null(anchor)) {
+      initial_cm <- anchor$thickness_cm[[1]]
+      daily <- daily %>% filter(date > anchor$date[[1]])
+    }
+
+    result <- daily %>%
       mutate(
         daily_fdd = pmax(0, -surface_daily_mean_c),
         cumulative_fdd = cumsum(daily_fdd),
-        calculated_thickness_cm = MODEL_ALPHA * sqrt(cumulative_fdd),
-        plot_time = as.POSIXct(date, tz = site_timezone()) + hours(12)
+        calculated_thickness_cm = sqrt(initial_cm^2 + MODEL_ALPHA^2 * cumulative_fdd),
+        plot_time = if (is.null(anchor)) as.POSIXct(date, tz = site_timezone()) + hours(12) else local_noon(date)
       )
+    if (is.null(anchor) || nrow(result) == 0) return(result)
+    bind_rows(
+      tibble(date = anchor$date, daily_fdd = 0, cumulative_fdd = 0,
+             calculated_thickness_cm = initial_cm, plot_time = local_noon(anchor$date)),
+      result
+    )
   })
 
   output$ice_summary <- renderUI({
-    current <- tail(model_data(), 1)
+    validate(need(any(site_sensor_config()$model_candidate), "Ice thickness is not configured for this site yet."))
+    model <- model_data()
+    validate(need(nrow(model) > 0, "Surface temperature data are unavailable."))
+    current <- tail(model, 1)
+    model_start <- active_site()$default_model_start[[1]]
+    anchor <- model_anchor()
+    surface_count <- site_sensor_config() %>%
+      filter(model_candidate) %>%
+      summarise(count = n_distinct(sensor_sn)) %>%
+      pull(count)
     div(
       class = "thickness-center",
       div(class = "ice-number", number(current$calculated_thickness_cm, accuracy = 0.1)),
       div(class = "ice-unit", "centimeters"),
       p(
         class = "ice-method",
-        HTML("Calculated with &alpha; = 3.5 using the daily average of both ice-surface temperature sensors.")
+        HTML(sprintf(
+          "Calculated with &alpha; = 3.5 using the daily average of %d ice-surface temperature sensor%s.",
+          surface_count,
+          if (surface_count == 1) "" else "s"
+        ))
+      ),
+      if (!is.null(anchor)) div(
+        class = "ice-detail",
+        "Initialized from ", number(anchor$thickness_cm[[1]], accuracy = 0.1),
+        " cm measured on ", format(anchor$date[[1]], "%B %d, %Y"), "."
       ),
       div(
         class = "ice-detail",
         number(current$cumulative_fdd, accuracy = 0.1),
-        " accumulated freezing degree days through ",
+        " accumulated freezing degree days",
+        if (!is.na(model_start)) paste(" from", format(as.Date(model_start), "%B %d, %Y")),
+        " through ",
         format(current$date, "%B %d, %Y")
       )
     )
@@ -312,11 +415,20 @@ server <- function(input, output, session) {
   output$combined_plot <- renderPlot({
     temperatures <- temperature_data()
     ice <- model_data()
+    measurements <- ice_measurements %>%
+      filter(site_id == active_site()$site_id[[1]], !is.na(date),
+             is.finite(thickness_cm), date >= season_start()) %>%
+      mutate(plot_time = as.POSIXct(
+        format(date, "%Y-%m-%d 12:00:00"),
+        format = "%Y-%m-%d %H:%M:%S", tz = site_timezone()
+      ))
     validate(need(nrow(temperatures) > 0, "No temperature data are available after September 1."))
 
     temperature_upper <- max(temperatures$temp_c, na.rm = TRUE)
     temperature_upper <- max(5, temperature_upper)
-    ice_upper <- max(ice$calculated_thickness_cm, na.rm = TRUE)
+    has_ice <- nrow(ice) > 0
+    has_measurements <- nrow(measurements) > 0
+    ice_upper <- max(c(0, ice$calculated_thickness_cm, measurements$thickness_cm), na.rm = TRUE)
     ice_scale <- if (is.finite(ice_upper) && ice_upper > 0) {
       ice_upper / temperature_upper
     } else {
@@ -328,12 +440,20 @@ server <- function(input, output, session) {
       0
     }
     ice_breaks <- ice_breaks[ice_breaks >= 0]
-    plot_end <- max(c(temperatures$local_time, ice$plot_time), na.rm = TRUE)
+    plot_end <- max(c(temperatures$local_time, ice$plot_time, measurements$plot_time), na.rm = TRUE)
+    sensor_channels <- levels(droplevels(temperatures$channel))
+    sensor_palette <- c("#334e68", "#168aad", "#db7c26", "#2a9d8f", "#d1495b", "#5c4d7d")
+    sensor_colors <- stats::setNames(
+      rep(sensor_palette, length.out = length(sensor_channels)),
+      sensor_channels
+    )
+    series_colors <- if (has_ice) c(sensor_colors, "Calculated ice thickness" = "#7b2cbf") else sensor_colors
+    if (has_measurements) series_colors <- c(series_colors, "Measured ice thickness" = "#912b65")
 
     ggplot(temperatures, aes(local_time, temp_c, color = channel)) +
       geom_hline(yintercept = 0, color = "#9aabb5", linetype = "dotted", linewidth = .6) +
       geom_line(linewidth = .72, alpha = .9, na.rm = TRUE) +
-      geom_line(
+      (if (has_ice) geom_line(
         data = ice,
         aes(
           x = plot_time,
@@ -344,20 +464,17 @@ server <- function(input, output, session) {
         linewidth = 1.35,
         linetype = "longdash",
         na.rm = TRUE
-      ) +
+      )) +
+      (if (has_measurements) geom_point(
+        data = measurements,
+        aes(x = plot_time, y = thickness_cm / ice_scale, color = "Measured ice thickness"),
+        inherit.aes = FALSE,
+        shape = 18,
+        size = 4
+      )) +
       scale_color_manual(
-        values = c(
-          "Bed water temperature" = "#334e68",
-          "Ice surface temperature A" = "#168aad",
-          "Ice surface temperature B" = "#db7c26",
-          "Calculated ice thickness" = "#7b2cbf"
-        ),
-        breaks = c(
-          "Bed water temperature",
-          "Ice surface temperature A",
-          "Ice surface temperature B",
-          "Calculated ice thickness"
-        ),
+        values = series_colors,
+        breaks = names(series_colors),
         drop = FALSE
       ) +
       scale_x_datetime(
@@ -371,11 +488,11 @@ server <- function(input, output, session) {
       ) +
       scale_y_continuous(
         name = "Temperature (°C)",
-        sec.axis = sec_axis(
+        sec.axis = if (has_ice || has_measurements) sec_axis(
           ~ . * ice_scale,
-          name = "Calculated ice thickness (cm)",
+          name = "Ice thickness (cm)",
           breaks = ice_breaks
-        )
+        ) else waiver()
       ) +
       labs(x = NULL, color = NULL) +
       theme_minimal(base_size = 12) +
@@ -389,52 +506,35 @@ server <- function(input, output, session) {
       )
   })
 
-  camera_manifest <- reactivePoll(
-    intervalMillis = 300000,
-    session = session,
-    checkFunc = function() floor(as.numeric(Sys.time()) / 300),
-    valueFunc = function() {
-      tryCatch(
-        {
-          manifest <- read_csv_source(CAMERA_MANIFEST_URL, "data/camera_manifest.csv")
-          if (!"site_id" %in% names(manifest)) manifest$site_id <- DEFAULT_SITE_ID
-          manifest %>%
-            mutate(
-              site_id = as.character(site_id),
-              timestamp_utc = ymd_hms(timestamp_utc, tz = "UTC", quiet = TRUE)
-            ) %>%
-            arrange(desc(timestamp_utc))
-        },
-        error = function(e) tibble()
-      )
-    }
-  )
+  camera_snapshot <- reactive({
+    invalidateLater(300000, session)
+    camera_slug <- active_site()$camera_slug[[1]]
+    tryCatch(read_camera_snapshot(camera_slug), error = function(e) tibble())
+  })
 
   output$latest_camera_image <- renderUI({
-    manifest <- camera_manifest() %>% filter(site_id == DEFAULT_SITE_ID)
-    if (nrow(manifest) == 0) return(p("No camera image is available yet."))
+    snapshot <- camera_snapshot()
+    if (nrow(snapshot) == 0) return(p("No camera image received yet."))
     tags$a(
-      href = manifest$image_url[[1]],
+      href = snapshot$original_url[[1]],
       target = "_blank",
       tags$img(
-        src = manifest$image_url[[1]],
+        src = snapshot$image_url[[1]],
         class = "camera-main",
-        alt = "Latest Dot Lake camera image"
+        alt = paste("Latest", active_site()$site_name[[1]], "camera image")
       )
     )
   })
 
   output$latest_camera_details <- renderUI({
-    manifest <- camera_manifest() %>% filter(site_id == DEFAULT_SITE_ID)
-    if (nrow(manifest) == 0) return(NULL)
-    latest <- manifest[1, ]
-    local_time <- with_tz(latest$timestamp_utc, site_timezone())
+    snapshot <- camera_snapshot()
+    if (nrow(snapshot) == 0) return(NULL)
+    local_time <- with_tz(snapshot$timestamp_utc[[1]], site_timezone())
     div(
       class = "camera-caption",
       strong(format(local_time, "%B %d, %Y at %I:%M %p")),
-      if (!is.na(latest$caption[[1]]) && nzchar(latest$caption[[1]])) {
-        tagList(br(), latest$caption[[1]])
-      }
+      br(),
+      "Newest usable daylight image from the FieldCam R2 archive."
     )
   })
 }

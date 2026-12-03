@@ -314,9 +314,13 @@ server <- function(input, output, session) {
       filter(model_candidate) %>%
       pull(sensor_sn)
 
+    model_start <- as.Date(active_site()$default_model_start[[1]], format = "%Y-%m-%d")
+    model_timezone <- if (is.na(model_start)) "UTC" else site_timezone()
+
     temperature_data() %>%
       filter(sensor_sn %in% surface_sensor_sns) %>%
-      mutate(date = as.Date(local_time)) %>%
+      mutate(date = as.Date(local_time, tz = model_timezone)) %>%
+      filter(is.na(model_start) | date >= model_start) %>%
       group_by(date, sensor_sn) %>%
       summarise(sensor_daily_mean_c = mean(temp_c, na.rm = TRUE), .groups = "drop") %>%
       group_by(date) %>%
@@ -336,8 +340,10 @@ server <- function(input, output, session) {
 
   output$ice_summary <- renderUI({
     validate(need(any(site_sensor_config()$model_candidate), "Ice thickness is not configured for this site yet."))
-    current <- tail(model_data(), 1)
-    validate(need(nrow(current) > 0, "Surface temperature data are unavailable."))
+    model <- model_data()
+    validate(need(nrow(model) > 0, "Surface temperature data are unavailable."))
+    current <- tail(model, 1)
+    model_start <- active_site()$default_model_start[[1]]
     surface_count <- site_sensor_config() %>%
       filter(model_candidate) %>%
       summarise(count = n_distinct(sensor_sn)) %>%
@@ -357,7 +363,9 @@ server <- function(input, output, session) {
       div(
         class = "ice-detail",
         number(current$cumulative_fdd, accuracy = 0.1),
-        " accumulated freezing degree days through ",
+        " accumulated freezing degree days",
+        if (!is.na(model_start)) paste(" from", format(model$date[[1]], "%B %d, %Y")),
+        " through ",
         format(current$date, "%B %d, %Y")
       )
     )

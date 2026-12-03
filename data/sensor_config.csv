@@ -10,8 +10,8 @@ dot-lake,22585844-B,Battery Level,Probe A battery,FALSE,8
 dot-lake,22585845-B,Battery Level,Probe B battery,FALSE,9
 dot-lake,22188604-S,Battery,Station battery voltage,FALSE,10
 smith-lake,22609869-3,Water Temperature,Local air temperature (PT),FALSE,1
-smith-lake,22670121-1,Temperature,Temperature probe 22670121-1,FALSE,2
-smith-lake,22670122-1,Temperature,Temperature probe 22670122-1,FALSE,3
+smith-lake,22670121-1,Temperature,Intermittent temperature probe,FALSE,2
+smith-lake,22670122-1,Temperature,Ice-surface temperature,TRUE,3
 alexander-lake,22609829-3,Water Temperature,PT temperature (deployment unverified),FALSE,1
 alexander-lake,22670119-1,Temperature,Temperature probe 22670119-1,FALSE,2
 alexander-lake,22670120-1,Temperature,Temperature probe 22670120-1,FALSE,3
